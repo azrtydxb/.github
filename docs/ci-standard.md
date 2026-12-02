@@ -114,8 +114,14 @@ deploy-ref:
 - The publish job keeps pinning into `main` as before; prod pin PRs are untouched (prod
   still tracks `main` and a human merges its pin).
 - The deploy branch only fast-forwards along `main`, and never past a commit that changes
-  an image (anything outside `deploy-only-paths`, default `deploy/kuvryn-sync`) unless this
-  run's build contains it and its pins are on `main`. Values-only commits ride along.
+  both an image (anything outside `deploy-only-paths`, default `deploy/kuvryn-sync`) and the
+  deployed values, unless this run's build contains it and its pins are on `main`.
+  Values-only and code-only commits ride along: the environment reads only the deploy-only
+  paths from the branch, so code reaches it only inside an image. Stopping at code-only
+  commits as well starved the branch whenever merges came faster than builds, because each
+  build's pin landed after the next merge (Kuvryn-Orbit, 2026-12-02).
+- A values change that needs a newer image belongs in a deploy-only PR merged after that
+  image's pin (or in the same PR as the code, which then stops the walk until it is built).
 - No force push: two runs racing cannot move it backwards, and a stale run is a no-op.
 - A repo whose publish workflow skips deploy-only pushes (`paths-ignore`) may also call it
   on those pushes without `pins`, so a values-only change reaches the environment without
