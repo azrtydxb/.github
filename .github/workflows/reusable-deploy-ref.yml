@@ -10,10 +10,14 @@
 # pinning digests into main exactly as before; this workflow then fast-forwards the deploy
 # branch along main, but never past a commit whose images are not built and pinned yet:
 #
-#   - a commit is safe when this run's build contains it (an ancestor of the built commit)
-#     or when it only touches deploy-only paths (values, charts, pin commits, docs);
-#   - the walk stops at the first commit that is neither; the build of that commit moves
-#     the ref past it later;
+#   - a commit is safe when this run's build contains it (an ancestor of the built commit),
+#     when it only touches deploy-only paths (values, charts, pin commits, docs), or when it
+#     only touches code: the environment reads nothing but the deploy-only paths from the
+#     ref, so code reaches the cluster only through an image, never ahead of one;
+#   - the walk stops at the first commit that changes both code and deploy-only paths and is
+#     not in this build (new values that may need an image not pinned yet); the build of that
+#     commit moves the ref past it later. Stopping at code-only commits too would starve the
+#     ref whenever merges come faster than builds: each pin lands after the next merge;
 #   - with `pins`, the ref only moves once those digests/tags are on the branch (the dev
 #     pin PR may still be merging), so a failed or unpinned build never moves it;
 #   - the push is a plain fast-forward (no force): the server rejects anything else, so
@@ -132,6 +136,12 @@ jobs:
             git rev-parse --verify --quiet "$1^" >/dev/null || return 0
             ! git diff --quiet "$1^" "$1" -- . "${excludes[@]}"
           }
+          # deploy_affecting <commit>: the commit changes something under the deploy-only paths,
+          # which the environment reads from the ref.
+          deploy_affecting() {
+            git rev-parse --verify --quiet "$1^" >/dev/null || return 0
+            ! git diff --quiet "$1^" "$1" -- "${only[@]}"
+          }
 
           # 1. Wait for this build's pins to reach the branch (a pin PR may still be merging).
           deadline=$(($(date +%s) + WAIT_MINUTES * 60))
@@ -181,13 +191,15 @@ jobs:
           fi
 
           # 3. Walk the branch forward from the ref. A commit is safe when the build vouches for it
-          # (it is an ancestor of the built commit) or it only touches deploy-only paths (values,
-          # charts, pins, docs). The first commit that is neither stops the walk: the image that
-          # contains it is not built yet, and that build's own run moves the ref past it.
+          # (it is an ancestor of the built commit), when it only touches deploy-only paths (values,
+          # charts, pins, docs), or when it only touches code (the environment reads only the
+          # deploy-only paths, so its code arrives with its image). The first commit that changes
+          # both code and deploy-only paths outside this build stops the walk: its values may need
+          # an image that is not built yet, and that build's own run moves the ref past it.
           target=
           blocked=
           while read -r c; do
-            if git merge-base --is-ancestor "$c" "$built" || ! image_affecting "$c"; then
+            if git merge-base --is-ancestor "$c" "$built" || ! image_affecting "$c" || ! deploy_affecting "$c"; then
               target=$c
             else
               blocked=$c
@@ -195,7 +207,7 @@ jobs:
             fi
           done < <(git rev-list --reverse --first-parent "${from}..${tip}")
           if [ -n "$blocked" ]; then
-            echo "::notice::stopping before $(git log -1 --format='%h %s' "$blocked"): it changes the images and its build has not pinned yet"
+            echo "::notice::stopping before $(git log -1 --format='%h %s' "$blocked"): it changes the images and the deployed values, and its build has not pinned yet"
           fi
           if [ -z "$target" ]; then
             [ -n "$current" ] || target=$built
